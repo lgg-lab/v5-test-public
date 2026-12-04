@@ -1,0 +1,85 @@
+name: Publish
+# Fixed text: no input ever appears in the run's name (run pages are public).
+run-name: Publish request
+
+# Publishes ONE prepared commit that waits in this repository's private
+# holding repository. Started by the owner, by hand. The "check" job has no
+# secret. The "publish" job waits for the approval of its environment; only
+# then does it receive the publisher key.
+# Scripts: .github/publish/ (taken from this repository's default branch).
+# The inputs are read by the script from the run's event file only; this
+# file never refers to them in an expression.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full id (40 hex digits) of the prepared commit, from its page in the holding repository
+        required: true
+        type: string
+      branch:
+        description: Branch of this repository to update
+        required: false
+        type: string
+        default: main
+      maintenance:
+        description: Workflow maintenance only (uses the temporary maintenance environment)
+        required: false
+        type: boolean
+        default: false
+
+# The workflow token gets no permission at all.
+permissions: {}
+
+jobs:
+  check:
+    name: Check the request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      branch: ${{ steps.check.outputs.branch }}
+      maintenance: ${{ steps.check.outputs.maintenance }}
+    steps:
+      # No action is used. This public repository is read without a token,
+      # at the exact commit of this workflow run.
+      - name: Get the publishing scripts
+        run: |
+          git init -q .
+          git -c protocol.allow=never -c protocol.https.allow=always fetch -q --depth 1 --no-tags "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD -- .github/publish
+      - name: Check the request
+        id: check
+        # No input is passed to this step, neither inline nor through
+        # "env:": the runner prints a step's env block in the log before the
+        # script starts, and logs of a public repository are public. The
+        # script reads the three inputs from the event file of the run
+        # (GITHUB_EVENT_PATH), validates them, and writes only validated
+        # values to the outputs.
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash .github/publish/publish-run.sh check
+
+  publish:
+    name: Publish ${{ needs.check.outputs.sha }} to ${{ needs.check.outputs.branch }}
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Required reviewer: the owner. The secret below is released only after
+    # the approval. "publish-maintenance" exists only while the owner
+    # maintains the workflow; otherwise it holds no secret and the job stops.
+    environment: ${{ needs.check.outputs.maintenance == 'true' && 'publish-maintenance' || 'publish' }}
+    steps:
+      - name: Get the publishing scripts
+        run: |
+          git init -q .
+          git -c protocol.allow=never -c protocol.https.allow=always fetch -q --depth 1 --no-tags "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD -- .github/publish
+      - name: Publish the approved commit
+        # Only job 1's validated outputs are passed on, never an input.
+        env:
+          PUBLISH_APP_PRIVATE_KEY: ${{ secrets.PUBLISH_APP_PRIVATE_KEY }}
+          REQ_SHA: ${{ needs.check.outputs.sha }}
+          REQ_BRANCH: ${{ needs.check.outputs.branch }}
+          REQ_MAINTENANCE: ${{ needs.check.outputs.maintenance }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash .github/publish/publish-run.sh publish
